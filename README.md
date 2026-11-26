@@ -8,6 +8,7 @@ A small always-on-top widget for Windows that shows every AI coding agent you ha
 - **Jump:** opens that agent's own chat in Claude desktop (other apps: brings them forward).
 - **Fold agents** to a single row to watch one while the rest stay out of the way.
 - **Alerts:** a sound when an agent finishes or needs you, a short peek that opens the panel with the result (it stays open while your pointer is on it), and an optional "jump to the chat when an agent finishes".
+- **Pause (⏸ in the top bar):** stops the panel opening by itself, with no peeks and no auto-open when an agent needs you. Sounds and the header still tell you what's happening. Click ▶ to resume; it stays paused after a restart.
 - **Shortcut:** Ctrl+\` shows or hides the panel from anywhere. Change it in settings.
 - **Settings (⚙):** sounds, peek length, keep on top, opacity, shortcut and position. It remembers where you drag it and grows away from the nearest screen edge, never over the taskbar.
 

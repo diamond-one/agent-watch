@@ -51,6 +51,7 @@ DEFAULTS = {
     "sound_name": "Chime",
     "opacity": 0.97,
     "auto_expand": True,
+    "paused": False,  # top-bar pause: the panel never opens by itself (no peeks, no auto-open)
     "peek_finish": True,  # briefly expand when an agent finishes
     "peek_seconds": 3.0,
     "check_updates": True,  # look on GitHub for a newer version (twice a day)
@@ -267,20 +268,41 @@ class Hotkey:
 
 
 # --- sessions -------------------------------------------------------------
+_last_good = {}  # path -> last session read cleanly from it
+_first_seen = {}  # session id -> when it first showed up
+
+
 def read_sessions():
     out = []
     SESSIONS.mkdir(parents=True, exist_ok=True)
-    for p in SESSIONS.glob("*.json"):
+    paths = set(SESSIONS.glob("*.json"))
+    for p in paths:
         try:
             s = json.loads(p.read_text(encoding="utf-8"))
+            _last_good[p] = s
         except Exception:
-            continue
+            # The hook was swapping the file in as we read it (Windows refuses the read). Use the
+            # last good copy: dropping the agent for one tick made its card blink out and back.
+            s = _last_good.get(p)
+            if s is None:
+                continue
         if time.time() - s.get("updated", 0) > STALE_SECONDS:
             p.unlink(missing_ok=True)
             continue
+        _first_seen.setdefault(s["id"], time.time())
         out.append(s)
+    for p in set(_last_good) - paths:
+        del _last_good[p]
     order = {"waiting": 0, "running": 1, "done": 2, "idle": 3}
-    out.sort(key=lambda s: (order.get(s.get("status"), 9), -s.get("updated", 0)))
+
+    def key(s):
+        status = s.get("status")
+        # running agents update on every tool call; ordering them by that swapped the cards
+        # around constantly, so they keep the order they arrived in (newest on top)
+        when = _first_seen[s["id"]] if status == "running" else s.get("updated", 0)
+        return order.get(status, 9), -when
+
+    out.sort(key=key)
     return out
 
 
@@ -644,6 +666,9 @@ class AgentWatch:
         self._moved = False
         self.pulse_dots = []
         self.pulse_on = True
+        self.parts = {}  # key -> (what it shows, widget): see render()
+        self.latest = {}  # session id -> the session as last read
+        self.forced = 0  # bumped by each forced redraw, so the settings panel picks up its own changes
         self.body = tk.Frame(self.root, bg=BG)
         self.body.pack(fill="both", expand=True, padx=1, pady=1)
         self.root.bind("<ButtonPress-1>", self._drag_start)
@@ -763,6 +788,8 @@ class AgentWatch:
         sig = json.dumps([self.expanded, self.show_settings, self.cfg, sorted(self.open_cards),
                           self.capturing, self.capture_msg, self.hotkey.ok, self.update, sessions], sort_keys=True)
         if sig != self.sig:
+            if self.sig is None:  # an action asked for a redraw (not just an agent update)
+                self.forced += 1
             self.sig = sig
             self.render(sessions)
         self.root.after(700, self.tick)
@@ -775,7 +802,7 @@ class AgentWatch:
                 if status == "done" and old in ("running", "waiting"):
                     if self.cfg["sound_finish"]:
                         play_sound(self.cfg["sound_name"])
-                    if self.cfg["peek_finish"]:
+                    if self.cfg["peek_finish"] and not self.cfg["paused"]:
                         self.start_peek(sid)
                     if self.cfg["jump_on_finish"]:
                         done = next((x for x in sessions if x["id"] == sid), None)
@@ -786,7 +813,7 @@ class AgentWatch:
                         self.set_collapsed(self.collapsed - {sid})
                     if self.cfg["sound_attention"]:
                         play_sound(self.cfg["sound_name"])
-                    if self.cfg["auto_expand"] and not self.expanded:
+                    if self.cfg["auto_expand"] and not self.cfg["paused"] and not self.expanded:
                         self.expanded = True
                     self.cancel_peek()  # keep the request visible
         self.prev_status = current
@@ -881,8 +908,14 @@ class AgentWatch:
             surface = CARD_HOVER if hover else (BORDER if active else bg)
             ink = FG if (hover or active) else DIM
             layers = [(surface, sdf_box(mid, mid, mid - 1, mid - 1, 8 if size >= 28 else 6))]
-            if kind != "cog":
+            if kind in self.CHEVRONS:
                 pts = [(mid + dx, mid + dy) for dx, dy in self.CHEVRONS[kind]]
+                layers.append((ink, sdf_stroke(pts, 2)))
+            elif kind == "pause":  # two bars
+                for dx in (-3, 3):
+                    layers.append((ink, sdf_stroke([(mid + dx, mid - 5), (mid + dx, mid + 5)], 2)))
+            elif kind == "play":  # an outlined triangle
+                pts = [(mid - 3, mid - 5), (mid + 5, mid), (mid - 3, mid + 5), (mid - 3, mid - 5)]
                 layers.append((ink, sdf_stroke(pts, 2)))
             c.create_image(0, 0, anchor="nw",
                            image=aa_image(("ib", kind, size, surface, ink, bg), size, size, bg, layers))
@@ -902,9 +935,11 @@ class AgentWatch:
         return a in ("bl", "bc", "br") or (a == "free" and self.cfg.get("ay") == "b")
 
     def render(self, sessions):
-        for w in self.body.winfo_children():
-            w.destroy()
-        self.pulse_dots = []
+        """Update the panel in place: only the parts whose content changed are rebuilt.
+        Rebuilding everything meant creating and destroying ~200 native widgets per agent step,
+        which took 100-600 ms with Windows showing the half-built panel the whole time (a flash
+        on every update). Unchanged parts keep their widgets and are only moved into order."""
+        self.latest = {s["id"]: s for s in sessions}
         running = sum(1 for s in sessions if s.get("status") == "running")
         waiting = sum(1 for s in sessions if s.get("status") == "waiting")
         if waiting:
@@ -916,15 +951,125 @@ class AgentWatch:
         else:
             label, state = "no agents", "idle"
 
+        want = [(("bar",), (label, state, self.expanded != self.grows_up(), self.show_settings,
+                            bool(self.update_available()), self.cfg["paused"]),
+                 lambda: self.header(label, state))]
+        if self.expanded:
+            if self.show_settings:
+                want.append((("settings",), json.dumps(
+                    [self.cfg, self.capturing, self.capture_msg, self.hotkey.ok, self.update,
+                     self.forced], sort_keys=True, default=str), self.settings_panel))
+            else:
+                if not sessions:
+                    want.append((("empty",), "", self.empty_note))
+                if len(sessions) > 1:
+                    all_closed = set(self.latest) <= self.collapsed
+                    want.append((("tools",), (len(sessions), all_closed),
+                                 lambda: self.tools_row(len(sessions), all_closed)))
+                for s in sessions:
+                    want.append((("card", s["id"]), self.card_sig(s), lambda s=s: self.card(s)))
+
+        keys = {key for key, _, _ in want}
+        dirty = (any(key not in self.parts or self.parts[key][0] != sig for key, sig, _ in want)
+                 or any(k not in keys and w.winfo_ismapped() for k, (_, w) in self.parts.items()))
+        frozen = dirty and self.root.winfo_ismapped() and self._freeze(True)
+        try:
+            self._apply(want)
+        finally:
+            if frozen:
+                self.root.update_idletasks()  # lay out while Windows isn't painting
+                self._freeze(False)
+        self.place()
+        if frozen:
+            self.root.update()  # paint the new layout now, in one go
+
+    def _freeze(self, on):
+        """WM_SETREDRAW on the window: while off, Windows keeps showing the last frame."""
+        try:
+            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            user32.SendMessageW(hwnd, 0x000B, 0 if on else 1, 0)
+            if not on:  # RDW_INVALIDATE | RDW_ALLCHILDREN (no erase: old pixels stay until repainted)
+                user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0080)
+            return True
+        except Exception:
+            return False
+
+    def _apply(self, want):
+        parts, order = {}, []
+        for key, sig, build in want:
+            old = self.parts.pop(key, None)
+            if old and old[0] == sig:
+                w = old[1]
+            else:
+                if old:
+                    old[1].destroy()
+                w = build()
+            parts[key] = (sig, w)
+            order.append(w)
+        for key, (sig, w) in self.parts.items():
+            if key[0] == "card" and key[1] in self.latest:  # folded away, not gone: keep it ready
+                w.pack_forget()
+                parts[key] = (sig, w)
+            else:
+                w.destroy()
+        self.parts = parts
+
+        slaves = self.body.pack_slaves()
+        if slaves != order:  # move parts into order; packed widgets that move are not redrawn
+            for i, w in enumerate(order):
+                if i:
+                    w.pack(**w.aw_pack, after=order[i - 1])
+                elif slaves and slaves[0] is not w:
+                    w.pack(**w.aw_pack, before=slaves[0])
+                else:
+                    w.pack(**w.aw_pack)
+        bar = parts[("bar",)][1]
+        self.pulse_dots = [bar.aw_dot] if bar.aw_state == "running" else []
+
+    def card_sig(self, s):
+        """Everything card() shows for this session: the card is rebuilt only when this changes
+        (not on every step the agent logs)."""
+        st = s.get("status", "idle")
+        sid = s["id"]
+        say = narration(s) if st == "running" else ""
+        choices = pending_choices(s) if st == "done" else None
+        return json.dumps([
+            st, session_title(s), s.get("project"), s.get("source"), s.get("task"), say,
+            s.get("summary") if st == "done" else None, choices,
+            bool(choices) and (sid, choices["ask"]) in self.answered,
+            s.get("pending"), s.get("note") if st == "waiting" else None,
+            sid in self.collapsed, sid in self.open_cards,
+            [nice_step(x) for x in s.get("steps", [])][-12:] if sid in self.open_cards else None,
+            latest_step(s) if st == "running" and not say else None,
+        ], sort_keys=True, default=str)
+
+    def empty_note(self):
+        w = tk.Label(self.body, text="Waiting for agent sessions…", fg=FAINT, bg=BG, font=(UI, 9))
+        w.aw_pack = dict(padx=12, pady=(0, 12), anchor="w")
+        return w
+
+    def tools_row(self, count, all_closed):
+        tools = tk.Frame(self.body, bg=BG)
+        tools.aw_pack = dict(fill="x", padx=12, pady=(0, 6))
+        tk.Label(tools, text=f"{count} AGENTS", fg=FAINT, bg=BG,
+                 font=(UI, 7, "bold")).pack(side="left")
+        self.chip(tools, "expand all" if all_closed else "collapse all",
+                  (lambda: self.set_collapsed(set())) if all_closed
+                  else (lambda: self.set_collapsed(self.collapsed | set(self.latest))),
+                  bg=BG, hover=CARD).pack(side="right")
+        return tools
+
+    def header(self, label, state):
         bar = tk.Frame(self.body, bg=BG)
-        bar.pack(fill="x", padx=10, pady=(6, 6))
+        bar.aw_pack = dict(fill="x", padx=10, pady=(6, 6))
         dot = tk.Label(bar, text="●", fg=COLORS[state], bg=BG, font=(UI, 9))
         dot.pack(side="left", padx=(2, 0))
-        if state == "running":
-            self.pulse_dots.append(dot)
+        bar.aw_dot, bar.aw_state = dot, state
         head = tk.Label(bar, text=label, fg=FG, bg=BG, font=(UI, 10, "bold"), cursor="hand2")
         head.pack(side="left", padx=(7, 0))
-        brand = tk.Label(bar, text="AGENT WATCH", fg=FAINT, bg=BG, font=(UI, 7, "bold"), cursor="hand2")
+        paused = self.cfg["paused"]
+        brand = tk.Label(bar, text="PAUSED" if paused else "AGENT WATCH", fg=DIM if paused else FAINT,
+                         bg=BG, font=(UI, 7, "bold"), cursor="hand2")
         brand.pack(side="left", padx=(10, 0))
         # the chevron points the way the panel will open (or, when open, where it folds)
         chev = self.icon_button(bar, "up" if self.expanded != self.grows_up() else "down",
@@ -932,30 +1077,17 @@ class AgentWatch:
         chev.pack(side="right")
         cog = self.icon_button(bar, "cog", self.toggle_settings, active=self.show_settings)
         cog.pack(side="right", padx=(0, 4))
+        # pause: while lit, the panel never opens by itself (play resumes)
+        pause = self.icon_button(bar, "play" if paused else "pause", self.toggle_pause, active=paused)
+        pause.pack(side="right", padx=(0, 4))
         for w in (bar, dot, head, brand):
             w.bind("<ButtonRelease-1>", self._toggle)
+        return bar
 
-        if self.expanded:
-            if self.show_settings:
-                self.settings_panel()
-            else:
-                if not sessions:
-                    tk.Label(self.body, text="Waiting for agent sessions…", fg=FAINT, bg=BG,
-                             font=(UI, 9)).pack(padx=12, pady=(0, 12), anchor="w")
-                if len(sessions) > 1:
-                    ids = {s["id"] for s in sessions}
-                    all_closed = ids <= self.collapsed
-                    tools = tk.Frame(self.body, bg=BG)
-                    tools.pack(fill="x", padx=12, pady=(0, 6))
-                    tk.Label(tools, text=f"{len(sessions)} AGENTS", fg=FAINT, bg=BG,
-                             font=(UI, 7, "bold")).pack(side="left")
-                    self.chip(tools, "expand all" if all_closed else "collapse all",
-                              (lambda: self.set_collapsed(set())) if all_closed
-                              else (lambda: self.set_collapsed(self.collapsed | ids)),
-                              bg=BG, hover=CARD).pack(side="right")
-                for s in sessions:
-                    self.card(s)
-        self.place()
+    def toggle_pause(self):
+        """Stop (or resume) the panel opening by itself: finish peeks and auto-open on requests.
+        A peek already showing still folds away as usual once the pointer leaves it."""
+        self.set_cfg(paused=not self.cfg["paused"])
 
     def _toggle(self, e):
         if not self._moved:
@@ -1161,7 +1293,7 @@ class AgentWatch:
     # --- settings panel ---------------------------------------------------
     def settings_panel(self):
         panel = tk.Frame(self.body, bg=CARD, padx=14, pady=10)
-        panel.pack(fill="x", padx=8, pady=(0, 8))
+        panel.aw_pack = dict(fill="x", padx=8, pady=(0, 8))
 
         top = tk.Frame(panel, bg=CARD)
         top.pack(fill="x")
@@ -1325,13 +1457,14 @@ class AgentWatch:
         if u.get("note"):
             tk.Label(panel, text=u["note"], fg=COLORS["waiting"], bg=CARD, font=(UI, 8),
                      wraplength=WIDTH - 60, justify="left", anchor="w").pack(anchor="w")
+        return panel
 
     # --- agent card -------------------------------------------------------
     def card(self, s):
         status = s.get("status", "idle")
         color = COLORS.get(status, FAINT)
         outer = tk.Frame(self.body, bg=CARD)
-        outer.pack(fill="x", padx=8, pady=(0, 8))
+        outer.aw_pack = dict(fill="x", padx=8, pady=(0, 8))
         tk.Frame(outer, bg=color, width=3).pack(side="left", fill="y")
         f = tk.Frame(outer, bg=CARD, padx=10, pady=8)
         f.pack(side="left", fill="both", expand=True)
@@ -1354,7 +1487,7 @@ class AgentWatch:
             state.pack(side="right", padx=(0, 2))
             for w in (row, name, state):
                 w.bind("<ButtonRelease-1>", lambda e, s=s: None if self._moved else self.toggle_collapse(s))
-            return
+            return outer
 
         head = tk.Frame(f, bg=CARD)
         head.pack(fill="x")
@@ -1363,7 +1496,8 @@ class AgentWatch:
         tk.Label(head, text=short(title or project, 22), fg=FG, bg=CARD,
                  font=(UI, 10, "bold")).pack(side="left")
         self.chip(head, "✕", lambda: self.dismiss(s), fg=FAINT, padx=5).pack(side="right")
-        self.chip(head, "jump", lambda: focus_app(source, s)).pack(side="right")
+        # the card can outlive many updates: act on the session as it is now
+        self.chip(head, "jump", lambda: focus_app(source, self.latest.get(s["id"], s))).pack(side="right")
         self.chip(head, "steps ▴" if s["id"] in self.open_cards else "steps",
                   lambda: self.toggle_card(s)).pack(side="right")
         # second line: status, which app, and the folder when the title replaced it
@@ -1436,6 +1570,7 @@ class AgentWatch:
         elif status == "running" and not say and latest_step(s):  # nothing said yet this turn
             tk.Label(f, text=f"› {short(latest_step(s), 90)}", fg=FAINT, bg=CARD, wraplength=wrap,
                      justify="left", anchor="w", font=(MONO, 8)).pack(fill="x", pady=(4, 0))
+        return outer
 
     # --- actions --------------------------------------------------------
     def set_collapsed(self, ids):
@@ -1448,7 +1583,7 @@ class AgentWatch:
     def reply(self, s, choices, action):
         self.answered.add((s["id"], choices["ask"]))
         self.sig = None
-        send_to_chat(self.root, s, action["text"])
+        send_to_chat(self.root, self.latest.get(s["id"], s), action["text"])
 
     def toggle_card(self, s):
         self.open_cards ^= {s["id"]}
