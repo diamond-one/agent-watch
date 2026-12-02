@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import startup  # noqa: E402
 import updates  # noqa: E402
-from watch_hook import clean_text, last_assistant_entry  # noqa: E402
+from watch_hook import clean_text, last_assistant_entry, question_answered  # noqa: E402
 
 try:
     import winsound
@@ -268,6 +268,34 @@ class Hotkey:
 
 
 # --- sessions -------------------------------------------------------------
+_answered = {}  # (transcript, question id) -> (transcript mtime, answered?)
+
+
+def answered_in_chat(s):
+    """A question answered in the chat fires no hook until the agent's next step, so the card
+    kept saying it needed you. Look for the answer in the transcript and move on as soon as
+    it is there."""
+    q = s.get("question")
+    t = s.get("transcript")
+    if s.get("status") != "waiting" or not q or not q.get("id") or not t:
+        return s
+    try:
+        mtime = os.path.getmtime(t)
+    except OSError:
+        return s
+    key = (t, q["id"])
+    hit = _answered.get(key)
+    if not hit or hit[0] != mtime:
+        hit = (mtime, question_answered(t, q["id"]))
+        _answered[key] = hit
+    if not hit[1]:
+        return s
+    s = dict(s, status="running")
+    s.pop("question", None)
+    s.pop("note", None)
+    return s
+
+
 _last_good = {}  # path -> last session read cleanly from it
 _first_seen = {}  # session id -> when it first showed up
 
@@ -290,7 +318,7 @@ def read_sessions():
             p.unlink(missing_ok=True)
             continue
         _first_seen.setdefault(s["id"], time.time())
-        out.append(s)
+        out.append(answered_in_chat(s))
     for p in set(_last_good) - paths:
         del _last_good[p]
     order = {"waiting": 0, "running": 1, "done": 2, "idle": 3}
@@ -1038,6 +1066,7 @@ class AgentWatch:
             s.get("summary") if st == "done" else None, choices,
             bool(choices) and (sid, choices["ask"]) in self.answered,
             s.get("pending"), s.get("note") if st == "waiting" else None,
+            s.get("question") if st == "waiting" else None,
             sid in self.collapsed, sid in self.open_cards,
             [nice_step(x) for x in s.get("steps", [])][-12:] if sid in self.open_cards else None,
             latest_step(s) if st == "running" and not say else None,
@@ -1543,7 +1572,10 @@ class AgentWatch:
                      anchor="w").pack(fill="x", pady=(6, 0))
 
         pending = s.get("pending")
-        if pending:
+        question = s.get("question") if status == "waiting" else None
+        if question and question.get("questions"):
+            self.question_box(f, s, question["questions"], wrap)
+        elif pending:
             box = tk.Frame(f, bg="#2a2118", padx=8, pady=6)
             box.pack(fill="x", pady=(8, 0))
             tk.Label(box, text="PERMISSION REQUEST", fg=COLORS["waiting"], bg="#2a2118",
@@ -1571,6 +1603,44 @@ class AgentWatch:
             tk.Label(f, text=f"› {short(latest_step(s), 90)}", fg=FAINT, bg=CARD, wraplength=wrap,
                      justify="left", anchor="w", font=(MONO, 8)).pack(fill="x", pady=(4, 0))
         return outer
+
+    def question_box(self, f, s, questions, wrap):
+        """A multiple-choice question from the agent: what it asks and the choices it offers.
+        It is answered in the chat (the card clears once the answer is in)."""
+        bg = "#2a2118"
+        box = tk.Frame(f, bg=bg, padx=8, pady=6)
+        box.pack(fill="x", pady=(8, 0))
+        tk.Label(box, text="QUESTION" if len(questions) == 1 else f"{len(questions)} QUESTIONS",
+                 fg=COLORS["waiting"], bg=bg, font=(UI, 7, "bold")).pack(anchor="w")
+        for i, q in enumerate(questions):
+            if i:
+                tk.Frame(box, bg="#3a2e22", height=1).pack(fill="x", pady=(8, 2))
+            if q.get("header"):
+                tk.Label(box, text=q["header"].upper(), fg=FAINT, bg=bg,
+                         font=(UI, 7, "bold")).pack(anchor="w", pady=(4, 0))
+            tk.Label(box, text=q.get("question", ""), fg=FG, bg=bg, wraplength=wrap - 16,
+                     justify="left", anchor="w", font=(UI, 9, "bold")).pack(fill="x", pady=(2, 4))
+            if q.get("multi"):
+                tk.Label(box, text="Pick one or more", fg=DIM, bg=bg, font=(UI, 7)).pack(anchor="w")
+            for o in q.get("options", []):
+                row = tk.Frame(box, bg=bg)
+                row.pack(fill="x", pady=(3, 0))
+                tk.Label(row, text="☐" if q.get("multi") else "○", fg=COLORS["waiting"], bg=bg,
+                         font=(UI, 8)).pack(side="left", anchor="n", padx=(0, 5))
+                text = tk.Frame(row, bg=bg)
+                text.pack(side="left", fill="x", expand=True)
+                tk.Label(text, text=o.get("label", ""), fg=FG, bg=bg, wraplength=wrap - 36,
+                         justify="left", anchor="w", font=(UI, 9)).pack(fill="x")
+                if o.get("description"):
+                    tk.Label(text, text=short(o["description"], 140), fg=DIM, bg=bg,
+                             wraplength=wrap - 36, justify="left", anchor="w",
+                             font=(UI, 8)).pack(fill="x")
+        foot = tk.Frame(box, bg=bg)
+        foot.pack(fill="x", pady=(8, 0))
+        tk.Label(foot, text="Answer in the chat", fg=DIM, bg=bg, font=(UI, 8)).pack(side="left")
+        self.chip(foot, "Open chat", lambda: focus_app(s.get("source", "claude"), self.latest.get(s["id"], s)),
+                  fg="#0d1a10", bg=COLORS["waiting"], hover="#ffbe7a", padx=12, pady=3,
+                  font=(UI, 9, "bold")).pack(side="right")
 
     # --- actions --------------------------------------------------------
     def set_collapsed(self, ids):

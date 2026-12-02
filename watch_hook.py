@@ -127,6 +127,84 @@ def last_assistant_entry(transcript_path):
     return "", 0.0
 
 
+def _tail_entries(transcript_path, size=600_000):
+    try:
+        with open(transcript_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - size))
+            lines = fh.read().decode("utf-8", "ignore").splitlines()
+    except Exception:
+        return []
+    out = []
+    for line in lines:
+        if '"tool_use' not in line:  # tool_use and tool_result entries only
+            continue
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            continue
+    return out
+
+
+def _blocks(entry):
+    msg = entry.get("message") if isinstance(entry, dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+
+
+def clean_questions(questions):
+    """The multiple-choice questions of an AskUserQuestion call, trimmed for the widget."""
+    out = []
+    for q in (questions or [])[:4]:
+        if not isinstance(q, dict):
+            continue
+        out.append({
+            "question": str(q.get("question", ""))[:400],
+            "header": str(q.get("header", ""))[:40],
+            "multi": bool(q.get("multiSelect")),
+            "options": [{"label": str(o.get("label", ""))[:80],
+                         "description": str(o.get("description", ""))[:200]}
+                        for o in (q.get("options") or [])[:6] if isinstance(o, dict)],
+        })
+    return out
+
+
+def open_question(transcript_path):
+    """(tool_use id, questions) of the latest AskUserQuestion still waiting for an answer, else
+    (None, None). The answer shows up in the transcript as a tool_result for that id."""
+    entries = _tail_entries(transcript_path)
+    answered = set()
+    for entry in reversed(entries):
+        for b in _blocks(entry):
+            if b.get("type") == "tool_result":
+                answered.add(b.get("tool_use_id"))
+            elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
+                if b.get("id") in answered:
+                    return None, None
+                return b.get("id"), clean_questions((b.get("input") or {}).get("questions"))
+    return None, None
+
+
+def question_answered(transcript_path, tool_use_id):
+    """Has the user answered this question (in the app, not through us)?"""
+    if not tool_use_id:
+        return False
+    try:
+        with open(transcript_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 400_000))
+            text = fh.read().decode("utf-8", "ignore")
+    except Exception:
+        return False
+    return f'"tool_use_id":"{tool_use_id}"' in text.replace('": "', '":"')
+
+
+def clear_request(s):
+    """The agent has moved on: drop any question or note left from waiting on the user."""
+    s.pop("question", None)
+    s.pop("note", None)
+
+
 def background_tasks(transcript_path):
     """How many background jobs (renders, watchers, monitors) the session started and has not
     been told have finished. Their completion arrives later as a <task-notification>."""
@@ -190,11 +268,15 @@ def main():
     s["transcript"] = event.get("transcript_path") or s.get("transcript", "")
     s["updated"] = time.time()
 
+    if name in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "Interrupt"):
+        clear_request(s)  # whatever it was waiting on has been answered
+
     if name == "SessionStart":
         s["status"] = "idle"
     elif name == "UserPromptSubmit":
         s["status"] = "running"
         s["background"] = 0
+        s.pop("pending", None)
         prompt = " ".join(str(event.get("prompt", "")).split())
         # Harness-injected turns (<task-notification>, <agent-message>, ...) are not user tasks.
         if prompt and not prompt.startswith("<"):
@@ -208,18 +290,27 @@ def main():
         s["steps"] = s["steps"][-30:]
     elif name == "PostToolUse":
         s["status"] = "running"
+        step = summarize_tool(event.get("tool_name", ""), event.get("tool_input"))
+        if (s.get("pending") or {}).get("tool") == step:  # allowed in the app's own dialog
+            s.pop("pending", None)
         if source == "cursor":  # Cursor has no pre-tool hook here, so log the step afterwards
-            s["steps"].append(summarize_tool(event.get("tool_name", ""), event.get("tool_input")))
+            s["steps"].append(step)
             s["steps"] = s["steps"][-30:]
     elif name == "Notification":
         s["status"] = "waiting"
         s["note"] = str(event.get("message", ""))[:160]
+        if "AskUserQuestion" in s["note"] and not s.get("question"):
+            qid, questions = open_question(s["transcript"])  # the note alone doesn't say what
+            if questions:
+                s["question"] = {"id": qid, "questions": questions}
     elif name == "Interrupt":
         s["status"] = "idle"
+        s.pop("pending", None)
     elif name == "AgentResponse":  # Cursor: the reply text arrives just before stop
         s["summary"] = clean_text(event.get("text"))
     elif name == "Stop":
         s["status"] = "done"
+        s.pop("pending", None)
         s["finished"] = time.time()
         text = event.get("last_assistant_message")
         if not text:
@@ -232,6 +323,14 @@ def main():
         s["background"] = waiting
         if waiting:
             s["status"] = "running"
+    elif name == "PermissionRequest" and event.get("tool_name") == "AskUserQuestion":
+        # A multiple-choice question, not a yes/no permission: show the question and its choices,
+        # and let the app ask it as usual (no decision from us, no waiting).
+        tool_input = event.get("tool_input") or {}
+        qid = event.get("tool_use_id") or open_question(s["transcript"])[0]
+        s["status"] = "waiting"
+        s["question"] = {"id": qid, "questions": clean_questions(tool_input.get("questions"))}
+        s.pop("note", None)
     elif name == "PermissionRequest":
         s["status"] = "waiting"
         req_id = uuid.uuid4().hex
@@ -242,8 +341,12 @@ def main():
         save(path, s)
         answer = wait_for_answer(req_id)
         s = load(path)
-        s.pop("pending", None)
-        s["status"] = "running" if answer else "waiting"
+        if (s.get("pending") or {}).get("id") == req_id:
+            s.pop("pending", None)
+            if answer:
+                s["status"] = "running"
+            # no answer from us: the app's dialog is still up, so it is still waiting
+        # else: answered in the app and the agent moved on; leave the newer state alone
         s["updated"] = time.time()
         save(path, s)
         if source == "cursor":
